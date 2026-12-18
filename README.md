@@ -1,3 +1,16 @@
+> [!IMPORTANT]
+> **Y900 / 8E (SM8750) fork modifications** — maintained by [KIDult2226](https://github.com/KIDult2226) · part of the [Y900 / TB522FU Linux porting hub](https://github.com/KIDult2226/y900-porting).
+>
+> **通用 / Universal**
+> - Dux/Material 3 mpv touch OSD, long-press fast-forward, touch gesture scripts (brightness/volume), audio/subtitle/more menus, info panel and native stats overlay.
+>
+> **Y900 / 8E (SM8750) 专用 / specific**
+> - Y900 (TB522FU) panel-specific NT36536E LUT/HDR profiles (`tb522fu.lua`, `lut/*.cube`), Y900 brightness/volume gestures and Dux integration; verified on Y900 with uinput touch injection.
+>
+> **Branch**: `main` · **Release**: [`y900-20261218`](https://github.com/KIDult2226/mpv-dux-y900/releases/tag/y900-20261218) · Configuration/script repository; release asset is the installable archive (no compiled binary).
+
+---
+
 # mpv-dux-y900
 
 为 **联想 Y900 13" 平板（Lenovo TB522FU / ARM64 Arch Linux）** 定制的 mpv 配置：在 **niri + Dux Shell 2.0** 上提供 Material 3 / Dux 风格的触屏 OSD、触屏手势、播放信息面板（含硬解/软解与 mpv 原生统计）、matugen 实时换色，以及 SM8750 VPU 硬解、HDR tone-mapping 和逐机面板 LUT 色彩管线。
