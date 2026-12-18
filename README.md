@@ -11,6 +11,31 @@
 
 ---
 
+## 总览 / Overview
+
+![Y900 mpv Dux 触屏 OSD](docs/assets/y900/overview.png)
+
+实机：Lenovo Y900 13"（TB522FU / SM8750）· Arch Linux ARM64 · mpv 0.42.0 · niri + Dux Shell 2.0 · 3840×2560 @120Hz 3× HiDPI。
+
+### 一眼看懂有什么改变 / At a glance
+
+| 方面 | 上游原版 | Y900 / 本 fork |
+| --- | --- | --- |
+| OSD / 控制 | 默认 mpv OSC | Dux/Material 3 触屏 OSD：标题+窗口按钮、进度/音量/音轨/字幕/长按倍速/全屏/更多设置；窄窗口自动收起 ±10s 按钮 |
+| 触屏手势 | 无 | 左侧上下滑亮度（Dux OSD）、右侧上下滑音量、长按 2.0× 快进 HUD、单击隐藏/显示控制条 |
+| 菜单 / 信息 | 原生菜单 | 音轨/字幕/更多菜单；Info 面板（硬解/软解徽标、编码/色彩/hwdec/刷新率/丢帧）与 mpv 原生统计 |
+| Y900 面板/解码 | 无 | SM8750 VPU VA-API 硬解、`tb522fu.lua` + NT36536E LUT/HDR profiles、matugen 换色、Dux 亮度/音量联动 |
+
+### GIF 演示 / Demos
+
+| 功能 | 演示 |
+| --- | --- |
+| 长按 2.0× 快进 HUD | ![Long press fast-forward](docs/assets/y900/demo-longpress.gif) |
+| 亮度/音量手势 + Dux OSD | ![Touch gestures and Dux OSD](docs/assets/y900/demo-osd-gestures.gif) |
+| 音轨/字幕/更多菜单与播放信息（Info） | ![Menus and info panel](docs/assets/y900/demo-menus-info.gif) |
+
+---
+
 # mpv-dux-y900
 
 为 **联想 Y900 13" 平板（Lenovo TB522FU / ARM64 Arch Linux）** 定制的 mpv 配置：在 **niri + Dux Shell 2.0** 上提供 Material 3 / Dux 风格的触屏 OSD、触屏手势、播放信息面板（含硬解/软解与 mpv 原生统计）、matugen 实时换色，以及 SM8750 VPU 硬解、HDR tone-mapping 和逐机面板 LUT 色彩管线。
