@@ -123,6 +123,65 @@ local function fmt_speed(sp)
     return string.format('%.2g×', sp)
 end
 
+local function trim_num(s)
+    s = tostring(s):gsub('0+$', '')
+    if s:sub(-1) == '.' then s = s:sub(1, -2) end
+    return s
+end
+
+local function fmt_fps(v, is_hz)
+    v = tonumber(v)
+    if not v or v <= 0 then return nil end
+    local s = string.format('%.3f', v)
+    s = trim_num(s)
+    return s .. (is_hz and ' Hz' or ' fps')
+end
+
+local function fmt_bitrate(bps)
+    bps = tonumber(bps)
+    if not bps or bps <= 0 then return nil end
+    if bps >= 1e6 then
+        return trim_num(string.format('%.2f', bps / 1e6)) .. ' Mbps'
+    elseif bps >= 1e3 then
+        return string.format('%.0f kbps', bps / 1e3)
+    end
+    return string.format('%.0f bps', bps)
+end
+
+local function fmt_bytes(n)
+    n = tonumber(n)
+    if not n or n < 0 then return nil end
+    local units = { 'B', 'KiB', 'MiB', 'GiB', 'TiB' }
+    local i = 1
+    while n >= 1024 and i < #units do
+        n = n / 1024
+        i = i + 1
+    end
+    if i == 1 then return string.format('%.0f %s', n, units[i]) end
+    return trim_num(string.format('%.2f', n)) .. ' ' .. units[i]
+end
+
+local function clean_str(v)
+    if type(v) == 'string' then
+        v = v:gsub('^%s+', ''):gsub('%s+$', '')
+        if v ~= '' then return v end
+    elseif type(v) == 'number' then
+        return tostring(v)
+    end
+    return nil
+end
+
+local function fit_text(s, maxw, size)
+    s = tostring(s or '')
+    if text_width(s, size) <= maxw then return s end
+    local out = ''
+    for _, ch in ipairs(utf8_chars(s)) do
+        if text_width(out .. ch .. '…', size) > maxw then break end
+        out = out .. ch
+    end
+    return out .. '…'
+end
+
 -- ---------------------------------------------------------------------------
 -- Theme (matugen output, hot-reloaded)
 -- ---------------------------------------------------------------------------
@@ -308,7 +367,8 @@ local mouse_x, mouse_y = 0, 0
 local hitboxes = {}
 local controls_until = 0
 local controls_user_hidden = false
-local menu_mode = nil -- nil | 'main' | 'audio' | 'subs'
+local menu_mode = nil -- nil | 'main' | 'audio' | 'subs' | 'info'
+local builtin_stats = false
 local hud = nil
 local hud_until = 0
 local ui_drag = nil
@@ -347,6 +407,15 @@ local function show_controls(dur)
     controls_user_hidden = false
     controls_until = mp.get_time() + (dur or 3.0)
     request_render()
+end
+
+local function dismiss_builtin_stats()
+    if not builtin_stats then return false end
+    builtin_stats = false
+    mp.commandv('script-binding', 'stats/display-page-1-toggle')
+    show_controls()
+    request_render()
+    return true
 end
 
 local function set_hud(kind, ...)
@@ -441,6 +510,264 @@ local function track_label(t, kind)
 end
 
 -- ---------------------------------------------------------------------------
+-- Playback info panel (mpv properties, including hwdec vs software decode)
+-- ---------------------------------------------------------------------------
+
+local function short_codec(t)
+    if type(t) ~= 'table' then return nil end
+    local name = clean_str(t['codec-desc']) or clean_str(t.codec) or clean_str(t.decoder)
+    if not name then return nil end
+    name = name:match('^[^/(]+') or name
+    name = clean_str(name) or name
+    local prof = clean_str(t['codec-profile'])
+    if prof and t.type ~= 'sub' then name = name .. ' (' .. prof .. ')' end
+    local dec = clean_str(t.decoder)
+    if dec and dec ~= '' and dec ~= t.codec then name = name .. ' [' .. dec .. ']' end
+    return name
+end
+
+local function color_desc(p)
+    if type(p) ~= 'table' then return nil end
+    local parts = {}
+    for _, k in ipairs({ 'primaries', 'gamma', 'colormatrix', 'colorlevels' }) do
+        local v = clean_str(p[k])
+        if v and v ~= 'unknown' and v ~= 'auto' then parts[#parts+1] = v end
+    end
+    if #parts == 0 then return nil end
+    return table.concat(parts, ' · ')
+end
+
+local function hdr_desc(p)
+    if type(p) ~= 'table' then return nil end
+    local is_hdr = p.gamma == 'pq' or p.gamma == 'hlg'
+        or (tonumber(p['sig-peak']) or 0) > 0.001
+    if not is_hdr then return nil end
+    local parts = {}
+    local sig = tonumber(p['sig-peak'])
+    if sig and sig > 0 then parts[#parts+1] = string.format('sig-peak %.2f', sig) end
+    local maxl = tonumber(p['max-luma'])
+    local minl = tonumber(p['min-luma'])
+    if maxl and maxl > 0 then
+        if minl then
+            parts[#parts+1] = string.format('%.3g–%.0f cd/m²', minl, maxl)
+        else
+            parts[#parts+1] = string.format('max %.0f cd/m²', maxl)
+        end
+    end
+    local cll = tonumber(p['max-cll'])
+    if cll and cll > 0 then parts[#parts+1] = string.format('MaxCLL %.0f', cll) end
+    local fall = tonumber(p['max-fall'])
+    if fall and fall > 0 then parts[#parts+1] = string.format('MaxFALL %.0f', fall) end
+    if #parts == 0 then return nil end
+    return table.concat(parts, ' · ')
+end
+
+local function decode_state()
+    local vt = mp.get_property_native('current-tracks/video')
+    local vp = mp.get_property_native('video-params')
+    if not vt and not vp then return nil end
+    local hwcur = clean_str(mp.get_property('hwdec-current'))
+    local hwopt_raw = mp.get_property_native('hwdec')
+    local hwopt
+    if type(hwopt_raw) == 'table' then
+        local vals = {}
+        for _, v in ipairs(hwopt_raw) do vals[#vals+1] = tostring(v) end
+        hwopt = #vals > 0 and table.concat(vals, ',') or nil
+    else
+        hwopt = clean_str(hwopt_raw)
+    end
+    local hardware = hwcur ~= nil and hwcur ~= '' and hwcur ~= 'no'
+    if hardware then
+        local detail = '硬解 · ' .. hwcur
+        if hwopt and hwopt ~= '' and hwopt ~= 'no' and hwopt ~= hwcur then
+            detail = detail .. '（hwdec=' .. hwopt .. '）'
+        end
+        return '硬解', detail, true
+    end
+    local detail = '软解'
+    if hwopt and hwopt ~= '' and hwopt ~= 'no' then
+        detail = '软解（hwdec=' .. hwopt .. ' 未生效）'
+    else
+        detail = '软解（hwdec=no）'
+    end
+    return '软解', detail, false
+end
+
+local function info_sections()
+    local sections = {}
+    local function add_section(title, rows)
+        local clean_rows = {}
+        for _, r in ipairs(rows) do
+            if r and r[1] and r[2] ~= nil then
+                local v = clean_str(tostring(r[2]))
+                if v and v ~= '' then clean_rows[#clean_rows+1] = { r[1], v } end
+            end
+        end
+        if #clean_rows > 0 then
+            sections[#sections+1] = { title = title, rows = clean_rows }
+        end
+    end
+
+    -- File
+    local frows = {}
+    local filename = clean_str(mp.get_property('filename'))
+    local media_title = clean_str(mp.get_property('media-title'))
+    local file_size = mp.get_property_number('file-size')
+    local file_format = clean_str(mp.get_property('file-format'))
+    local duration = mp.get_property_number('duration')
+    if filename then frows[#frows+1] = { '文件', filename } end
+    if media_title and media_title ~= filename then frows[#frows+1] = { '标题', media_title } end
+    do
+        local parts = {}
+        local sz = fmt_bytes(file_size)
+        if sz then parts[#parts+1] = sz end
+        if file_format then parts[#parts+1] = file_format end
+        if #parts > 0 then frows[#frows+1] = { '大小 / 封装', table.concat(parts, ' · ') } end
+    end
+    if duration and duration > 0 then
+        frows[#frows+1] = { '时长', fmt_time(duration) }
+        if file_size and file_size > 0 then
+            frows[#frows+1] = { '平均码率', fmt_bitrate(file_size * 8 / duration) }
+        end
+    end
+    add_section('文件', frows)
+
+    -- Video
+    local vt = mp.get_property_native('current-tracks/video')
+    local vp = mp.get_property_native('video-params')
+    local vo = mp.get_property_native('video-out-params')
+    local vrows = {}
+    if vt then
+        local codec = short_codec(vt)
+        if codec then
+            if vt.image then codec = '图片 · ' .. codec end
+            vrows[#vrows+1] = { '编码', codec }
+        end
+    elseif vp then
+        local c = clean_str(mp.get_property('video-format')) or clean_str(mp.get_property('video-codec'))
+        if c then vrows[#vrows+1] = { '编码', c } end
+    end
+    if vp then
+        if vp.w and vp.h then
+            local extra = {}
+            if vp['aspect-name'] and vp['aspect-name'] ~= '' and vp['aspect-name'] ~= '1:1' then
+                extra[#extra+1] = vp['aspect-name']
+            end
+            if vp.rotate and vp.rotate ~= 0 then extra[#extra+1] = '旋转 ' .. vp.rotate .. '°' end
+            local s = string.format('%d×%d', vp.w, vp.h)
+            if #extra > 0 then s = s .. ' · ' .. table.concat(extra, ' · ') end
+            vrows[#vrows+1] = { '分辨率', s }
+        end
+        local fps = mp.get_property_number('estimated-vf-fps') or mp.get_property_number('container-fps')
+        local fps_s = fmt_fps(fps)
+        if fps_s then vrows[#vrows+1] = { '帧率', fps_s } end
+        local pix = clean_str(vp['hw-pixelformat']) or clean_str(vp.pixelformat)
+        if pix then vrows[#vrows+1] = { '像素格式', pix } end
+        local vbr = mp.get_property_number('video-bitrate')
+        local vbr_s = fmt_bitrate(vbr)
+        if vbr_s then vrows[#vrows+1] = { '视频码率', vbr_s } end
+        local cin = color_desc(vp)
+        if cin then vrows[#vrows+1] = { '输入色彩', cin } end
+        local hdr = hdr_desc(vp)
+        if hdr then vrows[#vrows+1] = { 'HDR 元数据', hdr } end
+        if vo then
+            if vo.dw and vo.dh and vp.w and vp.h and (vo.dw ~= vp.w or vo.dh ~= vp.h) then
+                vrows[#vrows+1] = { '输出尺寸', string.format('%d×%d', vo.dw, vo.dh) }
+            end
+            local cout = color_desc(vo)
+            if cout and cout ~= cin then vrows[#vrows+1] = { '输出色彩', cout } end
+            local hdro = hdr_desc(vo)
+            if hdro and hdro ~= hdr then vrows[#vrows+1] = { '输出 HDR', hdro } end
+        end
+    end
+    add_section('视频', vrows)
+
+    -- Decode / output
+    local drows = {}
+    local _, ddetail = decode_state()
+    if ddetail then drows[#drows+1] = { '解码', ddetail } end
+    local vo_name = clean_str(mp.get_property('current-vo'))
+    local gpu_api = mp.get_property_native('gpu-api')
+    if type(gpu_api) == 'table' then gpu_api = table.concat(gpu_api, ',') end
+    gpu_api = clean_str(gpu_api)
+    local gpu_ctx = clean_str(mp.get_property('current-gpu-context'))
+        or clean_str(mp.get_property('gpu-context'))
+    local dn = mp.get_property_native('display-names')
+    if type(dn) == 'table' then dn = table.concat(dn, ',') end
+    dn = clean_str(dn)
+    local o_parts = {}
+    if vo_name then o_parts[#o_parts+1] = vo_name end
+    if gpu_api then o_parts[#o_parts+1] = gpu_api end
+    if gpu_ctx then o_parts[#o_parts+1] = gpu_ctx end
+    if dn then o_parts[#o_parts+1] = dn end
+    if #o_parts > 0 then drows[#drows+1] = { '视频输出', table.concat(o_parts, ' · ') } end
+    local dfps = mp.get_property_number('display-fps')
+        or mp.get_property_number('estimated-display-fps')
+    local dfps_s = fmt_fps(dfps, true)
+    if dfps_s then drows[#drows+1] = { '刷新率', dfps_s } end
+    local dropped_out = mp.get_property_number('frame-drop-count')
+    local dropped_dec = mp.get_property_number('decoder-frame-drop-count')
+    if dropped_out or dropped_dec then
+        drows[#drows+1] = { '丢帧', string.format('输出 %d · 解码 %d', dropped_out or 0, dropped_dec or 0) }
+    end
+    local avsync = mp.get_property_number('avsync')
+    if avsync then drows[#drows+1] = { '音画同步', string.format('%+.3f s', avsync) } end
+    add_section('解码 / 输出', drows)
+
+    -- Audio
+    local arows = {}
+    local at = mp.get_property_native('current-tracks/audio')
+    local ap = mp.get_property_native('audio-params')
+        or mp.get_property_native('audio-out-params')
+    if at or ap then
+        local parts = {}
+        if at then parts[#parts+1] = track_label(at, 'audio') end
+        local codec = short_codec(at)
+        if codec then parts[#parts+1] = codec end
+        if ap then
+            if ap['channel-count'] then
+                parts[#parts+1] = tostring(ap['channel-count']) .. ' 声道'
+            elseif clean_str(ap.channels) then
+                parts[#parts+1] = clean_str(ap.channels)
+            end
+            if ap.samplerate then parts[#parts+1] = tostring(ap.samplerate) .. ' Hz' end
+            local fmt = clean_str(ap.format)
+            if fmt then parts[#parts+1] = fmt end
+        end
+        if #parts > 0 then arows[#arows+1] = { '音频', table.concat(parts, ' · ') } end
+        local abr = mp.get_property_number('audio-bitrate')
+        local abr_s = fmt_bitrate(abr)
+        if abr_s then arows[#arows+1] = { '音频码率', abr_s } end
+        local ao = clean_str(mp.get_property('current-ao'))
+        local adev = clean_str(mp.get_property('audio-device'))
+        local out = {}
+        if ao then out[#out+1] = ao end
+        if adev and adev ~= 'auto' then out[#out+1] = adev end
+        if #out > 0 then arows[#arows+1] = { '音频输出', table.concat(out, ' · ') } end
+    else
+        arows[#arows+1] = { '音频', '无音频' }
+    end
+    add_section('音频', arows)
+
+    -- Subtitles
+    local srows = {}
+    local st = mp.get_property_native('current-tracks/sub')
+    if st then
+        local label = track_label(st, 'sub')
+        local codec = short_codec(st)
+        local val = label
+        if codec then val = val .. ' · ' .. codec end
+        if not state.subs then val = val .. '（已隐藏）' end
+        srows[#srows+1] = { '字幕', val }
+    else
+        srows[#srows+1] = { '字幕', '关闭' }
+    end
+    add_section('字幕', srows)
+
+    return sections
+end
+
+-- ---------------------------------------------------------------------------
 -- Actions
 -- ---------------------------------------------------------------------------
 
@@ -514,6 +841,9 @@ local function menu_action(id)
             return true
         elseif id == 'fastspeed' then
             cycle_fast_speed()
+            return true
+        elseif id == 'info' then
+            menu_mode = 'info'
             return true
         end
         run_action(id)
@@ -592,6 +922,7 @@ local function menu_spec()
         { id = 'fwd10', icon = ICON.forward10, label = '前进 10 秒' },
         { id = 'fullscreen', icon = state.fullscreen and ICON.fullscreen_exit or ICON.fullscreen,
           label = state.fullscreen and '退出全屏' or '全屏' },
+        { id = 'info', icon = ICON.info, label = '播放信息', chevron = true },
         { id = 'mute', icon = (state.mute or (state.volume or 0) <= 0) and ICON.volume_off or ICON.volume_up,
           label = state.mute and '取消静音' or '静音' },
         { id = 'fastspeed', icon = ICON.fast_forward, label = '长按快进倍速',
@@ -660,6 +991,24 @@ render_overlay = function()
     last_rendered_hud = (not menu_mode) and (hud ~= nil)
 
     if W <= 0 or H <= 0 then return end
+
+    if builtin_stats then
+        last_rendered_controls = false
+        last_rendered_menu = false
+        last_rendered_hud = false
+        hitboxes = {}
+        if last_data ~= '' then
+            last_data = ''
+            overlay.res_x = W
+            overlay.res_y = H
+            overlay.data = ''
+            overlay.hidden = true
+            overlay.z = 1000
+            overlay:update()
+        end
+        return
+    end
+
     local S = hidpi
     local Wl, Hl = W / S, H / S
 
@@ -692,7 +1041,110 @@ render_overlay = function()
             and mouse_y >= y0 * S and mouse_y <= y1 * S
     end
 
-    if menu_mode then
+    if menu_mode == 'info' then
+        -- Playback info panel: details from mpv properties + built-in stats button.
+        R(0, 0, Wl, Hl, 0, theme.scrim, 0.55)
+
+        local sections = info_sections()
+        local decode_label, _, decode_hw = decode_state()
+        local pad = 16
+        local header_h = 46
+        local sec_head_h = 24
+        local sec_gap = 8
+        local footer_h = 40
+        local row_h = 26
+        local mw = math.min(Wl - 24, 620)
+        local max_h = Hl - 24
+        local function total_height(rh)
+            local h = pad + header_h
+            for _, sec in ipairs(sections) do
+                h = h + sec_head_h + #sec.rows * rh + sec_gap
+            end
+            return h + 4 + footer_h + pad
+        end
+        while row_h > 20 and total_height(row_h) > max_h do
+            row_h = row_h - 1
+        end
+        local mh = math.min(total_height(row_h), max_h)
+        local mx0 = (Wl - mw) / 2
+        local my0 = math.max(12, (Hl - mh) / 2)
+        local mx1, my1 = mx0 + mw, my0 + mh
+
+        R(mx0, my0 + 5, mx1, my1 + 5, 30, theme.scrim, 0.45, nil, nil, 0, 14)
+        R(mx0, my0, mx1, my1, 30, theme.surface_container_high, 0.97,
+            theme.outline_variant, 0.55, 1.2)
+        HB(mx0, my0, mx1, my1, 'menu_noop')
+
+        -- Header
+        local hx = mx0 + pad + 4
+        local hy = my0 + pad + 18
+        R(hx, hy - 16, hx + 32, hy + 16, 16, theme.primary_container, 1.0)
+        I(hx + 16, hy, 5, ICON.info, 20, theme.on_primary_container, 1.0)
+        T(hx + 44, hy, 4, FONT_TEXT, 17, '播放信息', theme.on_surface, 1.0, true)
+        if decode_label then
+            local bw2 = text_width(decode_label, 12) + 22
+            local bx1 = mx1 - pad - 4
+            local bx0 = bx1 - bw2
+            R(bx0, hy - 13, bx1, hy + 13, 13,
+                decode_hw and theme.primary_container or theme.secondary_container, 1.0)
+            T((bx0 + bx1) / 2, hy, 5, FONT_TEXT, 12, decode_label,
+                decode_hw and theme.on_primary_container or theme.on_secondary_container, 1.0)
+        end
+
+        -- Sections
+        local y = my0 + pad + header_h
+        local lx = mx0 + pad + 4
+        local vx = lx + 108
+        local vmaxw = mx1 - pad - 4 - vx
+        for _, sec in ipairs(sections) do
+            local sy = y + 2
+            R(lx, sy + 3, lx + 3, sy + sec_head_h - 7, 1.5, theme.primary, 1.0)
+            T(lx + 10, sy + sec_head_h / 2 - 2, 4, FONT_TEXT, 12, sec.title,
+                theme.primary, 1.0, true)
+            y = y + sec_head_h
+            for _, row in ipairs(sec.rows) do
+                local cy = y + row_h / 2
+                T(lx, cy, 4, FONT_TEXT, 13, row[1], theme.on_surface_variant, 1.0)
+                T(vx, cy, 4, FONT_TEXT, 13, fit_text(row[2], vmaxw, 13),
+                    theme.on_surface, 1.0)
+                y = y + row_h
+            end
+            y = y + sec_gap
+        end
+
+        -- Footer buttons
+        local by0 = my1 - pad - footer_h + 2
+        local by1 = by0 + footer_h - 4
+        local bcy = (by0 + by1) / 2
+        local function info_button(bx0, bx1, icon, label, id, action)
+            local hov = hovered(bx0, by0, bx1, by1)
+            R(bx0, by0, bx1, by1, 18,
+                hov and theme.surface_container_highest or theme.surface_variant, 0.95)
+            local tw = text_width(label, 13)
+            local startx = (bx0 + bx1 - (18 + 6 + tw)) / 2
+            I(startx + 9, bcy, 5, icon, 17, theme.on_surface, 1.0)
+            T(startx + 24, bcy, 4, FONT_TEXT, 13, label, theme.on_surface, 1.0)
+            HB(bx0, by0, bx1, by1, 'menu', id, action)
+        end
+        local left_label = 'mpv 原生统计'
+        local left_x0 = mx0 + pad + 4
+        local left_w = math.max(170, 24 + 18 + 6 + text_width(left_label, 13) + 20)
+        info_button(left_x0, left_x0 + left_w, ICON.info, left_label, 'info_stats', function()
+            builtin_stats = true
+            menu_mode = nil
+            controls_user_hidden = true
+            mp.commandv('script-binding', 'stats/display-page-1-toggle')
+            request_render()
+        end)
+        local right_x1 = mx1 - pad - 4
+        local right_w = 96
+        info_button(right_x1 - right_w, right_x1, ICON.close, '关闭', 'info_close', function()
+            menu_mode = nil
+            show_controls()
+            request_render()
+        end)
+
+    elseif menu_mode then
         -- Dim scrim
         R(0, 0, Wl, Hl, 0, theme.scrim, 0.55)
 
@@ -1171,6 +1623,7 @@ end
 -- ---------------------------------------------------------------------------
 
 mp.register_script_message('single', function()
+    if dismiss_builtin_stats() then return end
     local mx, my = fresh_mouse()
     if menu_mode then
         local h = find_hit(mx, my)
@@ -1217,6 +1670,7 @@ mp.register_script_message('single', function()
 end)
 
 mp.register_script_message('double', function()
+    if dismiss_builtin_stats() then return end
     if menu_mode then return end
     local mx, my = fresh_mouse()
     if not has_media() then return end
@@ -1227,6 +1681,7 @@ mp.register_script_message('double', function()
 end)
 
 mp.register_script_message('long', function()
+    if dismiss_builtin_stats() then return end
     if menu_mode or fast_forwarding or not has_media() then return end
     local mx, my = fresh_mouse()
     if find_hit(mx, my) then return end -- don't trigger while pressing a control
@@ -1255,6 +1710,11 @@ mp.register_script_message('long_end', function()
 end)
 
 mp.register_script_message('drag_start', function()
+    if builtin_stats then
+        dismiss_builtin_stats()
+        ui_drag = { kind = 'ignore' }
+        return
+    end
     local mx, my = fresh_mouse()
     if menu_mode then
         ui_drag = { kind = 'ignore' }
@@ -1284,6 +1744,7 @@ mp.register_script_message('drag_start', function()
 end)
 
 mp.register_script_message('drag', function(dx, dy)
+    if builtin_stats then return end
     local dxn, dyn = tonumber(dx) or 0, tonumber(dy) or 0
     if ui_drag then
         if ui_drag.kind == 'timeline' then
@@ -1299,6 +1760,7 @@ mp.register_script_message('drag', function(dx, dy)
 end)
 
 mp.register_script_message('drag_end', function()
+    if builtin_stats then return end
     if ui_drag then
         local d = ui_drag
         ui_drag = nil
@@ -1434,10 +1896,12 @@ end)
 
 local theme_tick = 0
 mp.add_periodic_timer(0.1, function()
+    if builtin_stats then return end
     theme_tick = theme_tick + 1
     if theme_tick >= 5 then
         theme_tick = 0
-        if load_theme(false) then
+        local theme_changed = load_theme(false)
+        if theme_changed or menu_mode == 'info' then
             request_render()
         end
     end

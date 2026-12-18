@@ -1,6 +1,6 @@
 # mpv-dux-y900
 
-为 **联想 Y900 13" 平板（Lenovo TB522FU / ARM64 Arch Linux）** 定制的 mpv 配置：在 **niri + Dux Shell 2.0** 上提供 Material 3 / Dux 风格的触屏 OSD、触屏手势、matugen 实时换色，以及 SM8750 VPU 硬解、HDR tone-mapping 和逐机面板 LUT 色彩管线。
+为 **联想 Y900 13" 平板（Lenovo TB522FU / ARM64 Arch Linux）** 定制的 mpv 配置：在 **niri + Dux Shell 2.0** 上提供 Material 3 / Dux 风格的触屏 OSD、触屏手势、播放信息面板（含硬解/软解与 mpv 原生统计）、matugen 实时换色，以及 SM8750 VPU 硬解、HDR tone-mapping 和逐机面板 LUT 色彩管线。
 
 > 实测环境：Arch Linux ARM64 · mpv `0.42.0` · niri (`niri-dux-touch`) · Dux Shell 2.0 (`dms`) · 3840×2560 `DSI-1` (BOE NT36536E) · `Noto Sans CJK SC` + `Material Symbols Rounded`。
 
@@ -31,6 +31,16 @@
 ### 更多设置
 
 ![更多设置](screenshots/more-menu.png)
+
+### 播放信息（Info 面板）
+
+![播放信息](screenshots/info-panel.png)
+
+Dux 风格详情面板：右上角徽标直接显示 **硬解 / 软解**；内容包含文件、视频编码/分辨率/帧率/像素格式/输入输出色彩/HDR 元数据、解码方式与 `hwdec-current`、视频输出与显示设备、刷新率、丢帧、音画同步、当前音轨/音频格式/输出设备、当前字幕等。面板打开期间约每 0.5 秒刷新数值。
+
+底部 **mpv 原生统计** 按钮可打开 mpv 自带的完整 stats overlay（文件/Display/Video/Audio 详情，含 `HW:` 行）；点击画面任意处即可关闭并恢复 Dux 控制条：
+
+![mpv 原生统计](screenshots/info-native-stats.png)
 
 ### 长按倍速快进 HUD（默认 2.0×）
 
@@ -65,7 +75,17 @@ Dux / Material 3 风格的 mpv OSD + 菜单 + 手势分发中心：
 - **右上角窗口按钮胶囊**：最小化（`−`）、最大化（方格 `□`，基于 `window-maximized` 切换）、关闭（`×`）。窗口模式下常显；全屏下随控制条显示/隐藏。
 - **音轨菜单**：列出全部音轨，显示当前选中项（对勾 + primary 高亮），无音轨时显示提示。
 - **字幕菜单**：首项“关闭字幕”，随后列出全部字幕轨，高亮当前项。
-- **更多设置菜单**：播放/暂停、后退 10 秒、前进 10 秒、全屏、静音、长按快进倍速（显示当前值）、音轨、字幕。
+- **更多设置菜单**：播放/暂停、后退 10 秒、前进 10 秒、全屏、**播放信息**、静音、长按快进倍速（显示当前值）、音轨、字幕。
+- **播放信息面板（Info）**：
+  - 从“更多设置 → 播放信息”打开，Dux 卡片样式，单列分区展示：
+    - 文件：文件名/标题、大小与封装格式、时长、平均码率；
+    - 视频：编码（含 profile）、分辨率/宽高比、帧率、像素格式（硬解时取 `hw-pixelformat`）、视频码率、输入色彩（primaries / transfer / matrix / levels）、HDR 元数据（sig-peak / max-luma / max-cll / max-fall，若存在）、输出尺寸/输出色彩；
+    - 解码 / 输出：**硬解或软解**（右上角徽标 + 行内详情，依据 mpv `hwdec-current` 与 `hwdec` 配置判断）、视频输出（`current-vo` / GPU context / 显示设备名）、刷新率、解码/输出丢帧数、音画同步；
+    - 音频：当前音轨与编码、声道数、采样率、输出 format、音频码率、音频输出（AO / 设备）；
+    - 字幕：当前字幕轨及 codec / 隐藏 / 关闭状态。
+  - 打开期间每 0.5 秒刷新一次（丢帧、音画同步等实时变化）。
+  - 底部 **关闭** 按钮或点击卡片外区域关闭。
+  - 底部 **mpv 原生统计** 按钮：关闭 Dux 面板并把遮罩让给 mpv 内置 `stats` overlay（`script-binding stats/display-page-1-toggle`，即 `i` 键的默认统计页，显示 `HW: vaapi` 等完整信息）；此时单击/双击/长按/拖动都会先关闭内置统计并恢复 Dux 控制条。
 - **HUD**：音量、快进、seek、全屏等临时提示卡片；亮度 HUD 由 Dux 自己的 OSD 提供（`dms brightness`）。
 - **主题热重载**：每 0.5 秒检查 `~/.config/mpv/dux-theme.lua`；文件变化后自动重读并重绘，无需重启 mpv。文件缺失、语法错误或颜色格式非法时保留上一套有效配色（初始内置深色 fallback）。
 
@@ -170,7 +190,10 @@ osd-font=Noto Sans CJK SC
 | 进度条耳机图标 | 单击 | 打开音轨菜单 |
 | 进度条字幕图标 | 单击 | 打开字幕菜单（含“关闭字幕”） |
 | 进度条全屏图标 | 单击 | 切换全屏 |
-| 进度条 `⋮` | 单击 | 打开更多设置菜单 |
+| 进度条 `⋮` | 单击 | 打开更多设置菜单（含“播放信息”） |
+| 更多设置 → 播放信息 | 单击 | 打开播放信息面板（硬解/软解、编码、色彩、音频等详情） |
+| 播放信息 → `mpv 原生统计` | 单击 | 切换 mpv 内置 stats overlay（点画面任意处关闭） |
+| 播放信息 → `关闭` / 卡片外 | 单击 | 关闭信息面板，返回控制条 |
 | 右上角胶囊 | `−` / `□` / `×` | 最小化 / 最大化切换 / 关闭 mpv |
 
 > 菜单打开时背景压暗、控制条隐藏；点击卡片外区域或选择一个条目后关闭菜单。
@@ -185,7 +208,7 @@ osd-font=Noto Sans CJK SC
 ├── mpv.conf                         # vo=gpu-next, hwdec=vaapi, HDR profiles, Dux OSC 开关
 ├── dux-theme.lua                    # matugen 生成样例（首次可直接用，之后由 matugen 覆盖）
 ├── scripts/
-│   ├── dux_ui.lua                   # Dux/Material 3 OSD、菜单、手势分发、主题热重载
+│   ├── dux_ui.lua                   # Dux/Material 3 OSD、菜单、播放信息面板、手势分发、主题热重载
 │   ├── pointer-event.lua            # upstream 1.2.1 + *_long_end 回调
 │   ├── touch-gestures.lua           # upstream 1.1.0 + Y900 亮度/全屏/三区手势补丁
 │   └── tb522fu.lua                  # HDR/面板 LUT 单 profile 选择器（带 Ctrl+Alt+c bypass）
@@ -283,6 +306,8 @@ tools/hdr30/mpv_hdr30_check.sh --help
 - 左侧上下滑亮度：Dux 背光 29% → 35%，`actual_brightness` 同步变化；测试后已还原；键盘背光未变化。
 - 右侧上下滑音量：80 → 66；随后已还原。
 - 音轨菜单选择第 2 轨：`aid=2`；字幕菜单选择 English（字幕切换为 English）并选择“关闭字幕”（字幕隐藏，字幕按钮取消高亮）。
+- 播放信息面板：在 Y900 上用 `sample.mp4`（H.264 1920×1080 30fps，mpv 报告 `hwdec-current=vaapi`）实测显示“硬解 · vaapi”、编码/分辨率/像素格式 `nv12`/输入色彩/`gpu-next · waylandvk · DSI-1`/`120 Hz`/`输出 0 · 解码 0`/音轨与音频输出等；窗口与全屏均正常布局；mock 校验 `hwdec-current=no` 时显示“软解（hwdec=vaapi 未生效）”。
+- 点击“mpv 原生统计”实测打开 mpv 内置 stats overlay（可见 `HW: vaapi` 等完整字段）；单击画面关闭后 Dux 控制条恢复。
 - matugen 热重载：运行中临时修改主题 `primary` 后重绘生效，还原后恢复视觉一致；语法损坏的主题文件不会覆盖上一套颜色（mock 校验）。
 - 最终 headless 加载检查：`mpv --vo=null --ao=null` 无 error/warn。
 
