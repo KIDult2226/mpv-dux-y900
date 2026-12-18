@@ -1,0 +1,5 @@
+# Add to ~/.config/matugen/config.toml
+# (DMS merges user templates when run with --run-user-templates, default true)
+[templates.mpv_dux]
+input_path = '~/.config/matugen/templates/mpv-dux-theme.lua'
+output_path = '~/.config/mpv/dux-theme.lua'
