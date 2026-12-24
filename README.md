@@ -7,7 +7,7 @@
 > **Y900 / 8E (SM8750) 专用 / specific**
 > - Y900 (TB522FU) panel-specific NT36536E LUT/HDR profiles (`tb522fu.lua`, `lut/*.cube`), Y900 brightness/volume gestures and Dux integration; verified on Y900 with uinput touch injection.
 >
-> **Branch**: `main` · **Release**: [`y900-20261218`](https://github.com/KIDult2226/mpv-dux-y900/releases/tag/y900-20261218) · Configuration/script repository; release asset is the installable archive (no compiled binary).
+> **Branch**: `main` (`893aa56e`) · **Release**: [`y900-20261218`](https://github.com/KIDult2226/mpv-dux-y900/releases/tag/y900-20261218) · Configuration/script repository; release asset is the installable archive (no compiled binary).
 
 ---
 
