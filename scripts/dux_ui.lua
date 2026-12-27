@@ -4,17 +4,25 @@
 --
 -- Gestures (pointer-event -> dux_ui -> touch_gestures):
 --   single tap       : show / hide the bottom progress bar
---   double tap       : play / pause
+--   edge tap         : outer 25% left/right = -10 s / +10 s (stackable)
+--   double tap       : play / pause (with playback HUD)
 --   long press (hold): temporary fast-forward (default 2x, adjustable on bar)
 --   left third  v-drag: brightness (Dux)
---   middle third v-drag: down = fullscreen, up = exit fullscreen
+--   middle third v-drag: down = fullscreen, up = exit fullscreen (live preview)
 --   right third v-drag: volume
---   horizontal drag  : seek
+--   horizontal drag  : damped adaptive seek (50 ms preview, exact on release)
 -- Top-right window controls: minimize, maximize, close.
 
 local mp = require 'mp'
 local msg = require 'mp.msg'
 local assdraw = require 'mp.assdraw'
+local options = require 'mp.options'
+
+local ui_opts = {
+    edge_seek_enabled = true,
+    edge_seek_step = 10,
+}
+options.read_options(ui_opts, 'dux_ui')
 
 local FONT_TEXT = 'Noto Sans CJK SC'
 local FONT_ICON = 'Material Symbols Rounded'
@@ -430,6 +438,11 @@ local function set_hud(kind, ...)
         hud = { kind = 'seek', time = t, duration = d or state.duration or 0 }
     elseif kind == 'item' then
         hud = { kind = 'item', dir = args[1] or 'next' }
+    elseif kind == 'fullscreen_preview' then
+        hud = { kind = 'fullscreen', value = args[1] or '', preview = true }
+        hud_until = math.huge
+        request_render()
+        return
     elseif kind == 'fullscreen' or kind == 'playback' then
         hud = { kind = kind, value = args[1] or '' }
     else
@@ -1514,6 +1527,22 @@ render_overlay = function()
                 label = '播放进度'
                 value = fmt_time(t) .. ' / ' .. fmt_time(dur)
                 frac = dur > 0 and clamp(t / dur, 0, 1) or 0
+            elseif kind == 'edgeseek' then
+                local dir = tonumber(hud.dir) or 1
+                local step = tonumber(hud.step) or 10
+                local t = tonumber(hud.time) or 0
+                local dur = tonumber(hud.duration) or state.duration or 0
+                icon = dir > 0 and ICON.forward10 or ICON.replay10
+                label = dir > 0 and '快进' or '快退'
+                value = string.format('%s%d 秒', dir > 0 and '+' or '−',
+                    math.floor(step + 0.5))
+                frac = dur > 0 and clamp(t / dur, 0, 1) or 0
+            elseif kind == 'playback' then
+                local playing = hud.value == '播放中'
+                icon = playing and ICON.play or ICON.pause
+                label = '播放状态'
+                value = tostring(hud.value or '')
+                has_bar = false
             elseif kind == 'speed' then
                 local sp = tonumber(hud.value) or state.speed or 1
                 icon = ICON.speed
@@ -1537,8 +1566,16 @@ render_overlay = function()
                 label = '播放列表'
                 has_bar = false
             elseif kind == 'fullscreen' then
-                local fs = mp.get_property_native('fullscreen')
-                if fs == nil then fs = state.fullscreen end
+                local fs
+                local v = hud.value
+                if v == '1' or v == 'true' or v == true then
+                    fs = true
+                elseif v == '0' or v == 'false' or v == false then
+                    fs = false
+                else
+                    fs = mp.get_property_native('fullscreen')
+                    if fs == nil then fs = state.fullscreen end
+                end
                 icon = fs and ICON.fullscreen_exit or ICON.fullscreen
                 label = '显示'
                 value = fs and '全屏' or '窗口'
@@ -1622,7 +1659,7 @@ end
 -- Input routing (pointer-event is the sole mouse/touch source)
 -- ---------------------------------------------------------------------------
 
-mp.register_script_message('single', function()
+local function handle_single_tap()
     if dismiss_builtin_stats() then return end
     local mx, my = fresh_mouse()
     if menu_mode then
@@ -1667,6 +1704,45 @@ mp.register_script_message('single', function()
         controls_until = mp.get_time() + (state.paused and 0 or 3.0)
         request_render()
     end
+end
+
+mp.register_script_message('single', function()
+    handle_single_tap()
+end)
+
+-- Edge tap ±10 s (Video Touch Enhancer · Dux): outer 25% left/right of the
+-- video, immediate and stackable. Taps that land on the Dux UI (progress bar,
+-- volume bar, menus, buttons) keep their normal single-tap behavior.
+local function handle_edge_tap(direction)
+    if dismiss_builtin_stats() then return end
+    if not ui_opts.edge_seek_enabled then
+        handle_single_tap()
+        return
+    end
+    local mx, my = fresh_mouse()
+    if menu_mode or find_hit(mx, my) then
+        handle_single_tap()
+        return
+    end
+    if not has_media() then return end
+    local dur = state.duration or mp.get_property_number('duration') or 0
+    if dur <= 0 then return end
+    local step = clamp(tonumber(ui_opts.edge_seek_step) or 10, 1, 120)
+    local cur = mp.get_property_number('time-pos') or 0
+    local target = clamp(cur + direction * step, 0, dur)
+    mp.commandv('no-osd', 'seek', string.format('%.3f', target), 'absolute+exact')
+    hud = { kind = 'edgeseek', dir = direction, step = step,
+        time = target, duration = dur }
+    hud_until = mp.get_time() + 0.8
+    request_render()
+end
+
+mp.register_script_message('edge_left', function()
+    handle_edge_tap(-1)
+end)
+
+mp.register_script_message('edge_right', function()
+    handle_edge_tap(1)
 end)
 
 mp.register_script_message('double', function()
@@ -1677,7 +1753,11 @@ mp.register_script_message('double', function()
     -- Double tap anywhere on the video toggles play / pause.
     local h = find_hit(mx, my)
     if h and (h.kind == 'timeline' or h.kind == 'volume') then return end
+    local will_play = mp.get_property_native('pause') and true or false
     mp.commandv('cycle', 'pause')
+    hud = { kind = 'playback', value = will_play and '播放中' or '已暂停' }
+    hud_until = mp.get_time() + 0.8
+    request_render()
 end)
 
 mp.register_script_message('long', function()
@@ -1780,6 +1860,13 @@ end)
 
 mp.register_script_message('hud', function(kind, a, b)
     set_hud(kind, a, b)
+end)
+
+mp.register_script_message('hud_clear', function()
+    if hud then
+        hud = nil
+        request_render()
+    end
 end)
 
 -- ---------------------------------------------------------------------------

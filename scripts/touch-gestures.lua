@@ -6,8 +6,13 @@
 --    (`dms brightness get` / `dms ipc call brightness set`), serialized and
 --    throttled to 50 ms, with Dux success-line verification.
 --  * right third vertical drag adjusts mpv volume.
---  * middle third vertical drag: down = fullscreen, up = exit fullscreen.
---  * horizontal drag seeks by default (configurable to playlist).
+--  * middle third vertical drag: down = fullscreen, up = exit fullscreen
+--    (with live HUD preview once the drag threshold is crossed).
+--  * horizontal drag seeks by default (configurable to playlist), using the
+--    damped adaptive curve from Video Touch Enhancer · Dux: full-screen span
+--    is decoupled from duration (~90 s), norm^gamma, clamped by the clip's
+--    floor/ceil fractions; preview seeks are throttled to 50 ms (keyframes)
+--    and the final exact seek happens on release.
 --  * OSD feedback is delegated to dux_ui.lua (Dux styled HUD).
 
 local options = require('mp.options')
@@ -16,6 +21,11 @@ local utils = require('mp.utils')
 
 local opts = {
     horizontal_drag = 'seek',
+    seek_mode = 'adaptive',
+    seek_full_span = 90,
+    seek_damping = 1.5,
+    seek_span_floor_frac = 0.03,
+    seek_span_ceil_frac = 0.5,
     proportional_seek = true,
     seek_scale = 1,
     brightness_device = 'backlight:ktz8866-backlight',
@@ -30,8 +40,15 @@ options.read_options(opts, 'touch-gestures')
 if opts.horizontal_drag ~= 'playlist' and opts.horizontal_drag ~= 'seek' then
     msg.error('The option "horizontal_drag" supports the values "playlist" and "seek"')
 end
+if opts.seek_mode ~= 'adaptive' and opts.seek_mode ~= 'proportional' then
+    msg.error('The option "seek_mode" supports the values "adaptive" and "proportional"')
+end
 
 local unpack = table.unpack or unpack
+
+local function clamp(value, min_value, max_value)
+    return math.min(max_value, math.max(min_value, value))
+end
 
 local function send_hud(kind, a, b)
     local args = { 'script-message-to', 'dux_ui', 'hud', kind }
@@ -235,6 +252,8 @@ local ds_vol_max = nil
 local ds_speed = nil
 local drag_kind = nil
 local seek_time = nil
+local seek_preview_timer = nil
+local fullscreen_preview = nil
 
 local function do_seek(t, fast)
     if not t then return end
@@ -242,12 +261,48 @@ local function do_seek(t, fast)
         fast and 'absolute+keyframes' or 'absolute+exact')
 end
 
-local seek_timer = mp.add_timeout(0.05, function()
-    if drag_kind == 'seek' then
-        do_seek(seek_time, false)
+local function cancel_seek_preview()
+    if seek_preview_timer then
+        seek_preview_timer:kill()
+        seek_preview_timer = nil
     end
-end)
-seek_timer:kill()
+end
+
+-- During a drag, preview seeks are throttled to one every 50 ms (keyframe
+-- seeks only); drag_end performs the final exact seek.
+local function schedule_seek_preview()
+    if seek_preview_timer then return end
+    seek_preview_timer = mp.add_timeout(0.05, function()
+        seek_preview_timer = nil
+        if drag_kind == 'seek' and seek_time then
+            do_seek(seek_time, true)
+        end
+    end)
+end
+
+-- Damped adaptive seek mapping (matches Video Touch Enhancer · Dux):
+-- the full-screen span is decoupled from duration (~90 s by default), the
+-- normalized distance is raised to gamma, and the span is clamped between a
+-- floor/ceil fraction of the clip duration so short clips stay usable and
+-- very long films can still cover a meaningful range.
+local function resolve_seek_span(duration)
+    local base = clamp(tonumber(opts.seek_full_span) or 90, 5, 600)
+    local floor_frac = clamp(tonumber(opts.seek_span_floor_frac) or 0, 0, 0.2)
+    local ceil_frac = clamp(tonumber(opts.seek_span_ceil_frac) or 0.5, 0.05, 1)
+    local floor = math.min(duration, math.max(15, duration * floor_frac))
+    local ceil = math.min(duration, math.max(floor, duration * ceil_frac))
+    return clamp(base, floor, ceil)
+end
+
+local function seek_delta_from_drag(drag_dx, width, duration, position)
+    if not duration or duration <= 0 or not width or width <= 0 then return 0 end
+    local span = resolve_seek_span(duration)
+    local gamma = clamp(tonumber(opts.seek_damping) or 1.5, 1, 3)
+    local magnitude = (clamp(math.abs(drag_dx) / width, 0, 1) ^ gamma) * span
+    local delta = drag_dx < 0 and -magnitude or magnitude
+    local target = clamp(position + delta, 0, duration)
+    return target - position
+end
 
 local function drag_playlist(dx)
     drag_total = drag_total + dx
@@ -270,7 +325,9 @@ end
 local function drag_seek(dx)
     if not ds_dur or ds_dur <= 0 then return end
     drag_total = drag_total + dx
-    if opts.proportional_seek then
+    if opts.seek_mode == 'adaptive' then
+        seek_time = ds_time + seek_delta_from_drag(drag_total, ds_w, ds_dur, ds_time)
+    elseif opts.proportional_seek then
         seek_time = drag_total / ds_w * ds_dur * opts.seek_scale + ds_time
     else
         seek_time = drag_total * opts.seek_scale / scale + ds_time
@@ -278,13 +335,7 @@ local function drag_seek(dx)
     if seek_time < 0 then seek_time = 0 end
     if seek_time > ds_dur then seek_time = ds_dur end
 
-    if ds_w / ds_dur < 10 then
-        do_seek(seek_time, true)
-        seek_timer:kill()
-        seek_timer:resume()
-    else
-        do_seek(seek_time, false)
-    end
+    schedule_seek_preview()
     send_hud('seek', seek_time, ds_dur)
 end
 
@@ -356,6 +407,23 @@ local function drag(dx, dy)
         drag_seek(dx)
     elseif drag_kind == 'fullscreen' then
         drag_total = drag_total + dy
+        local threshold = (tonumber(opts.fullscreen_drag_distance) or 60) * scale
+        local target = nil
+        if drag_total >= threshold then
+            target = true
+        elseif drag_total <= -threshold then
+            target = false
+        end
+        local was = mp.get_property_native('fullscreen') and true or false
+        if target ~= nil and target ~= was then
+            if fullscreen_preview ~= target then
+                fullscreen_preview = target
+                send_hud('fullscreen_preview', target and '1' or '0')
+            end
+        elseif fullscreen_preview ~= nil then
+            fullscreen_preview = nil
+            mp.commandv('script-message-to', 'dux_ui', 'hud_clear')
+        end
     end
 end
 
@@ -364,7 +432,8 @@ local function drag_start()
     drag_total = 0
     drag_kind = nil
     seek_time = nil
-    seek_timer:kill()
+    fullscreen_preview = nil
+    cancel_seek_preview()
 end
 
 local function drag_end()
@@ -373,17 +442,23 @@ local function drag_end()
     elseif drag_kind == 'playlist' then
         drag_playlist_end()
     elseif drag_kind == 'seek' then
-        seek_timer:kill()
+        cancel_seek_preview()
         if seek_time then do_seek(seek_time, false) end
     elseif drag_kind == 'fullscreen' then
         local threshold = (tonumber(opts.fullscreen_drag_distance) or 60) * scale
-        if math.abs(drag_total) >= threshold then
-            local target = drag_total > 0
-            local was = mp.get_property_native('fullscreen') and true or false
-            if target ~= was then
-                mp.set_property_bool('fullscreen', target)
-                send_hud('fullscreen', '')
-            end
+        local target = nil
+        if drag_total >= threshold then
+            target = true
+        elseif drag_total <= -threshold then
+            target = false
+        end
+        local was = mp.get_property_native('fullscreen') and true or false
+        fullscreen_preview = nil
+        if target ~= nil and target ~= was then
+            mp.set_property_bool('fullscreen', target)
+            send_hud('fullscreen', target and '1' or '0')
+        else
+            mp.commandv('script-message-to', 'dux_ui', 'hud_clear')
         end
     end
     drag_total = 0

@@ -2,6 +2,9 @@
 -- https://github.com/christoph-heinrich/mpv-pointer-event
 --
 -- Low latency detection of single-click, double-click, long-click and dragging.
+-- Y900 patch: edge taps on the left/right outer zone of the left button fire
+-- dedicated callbacks immediately on release, without entering single/double
+-- click dispatch (used for the ±10 s edge seek from Video Touch Enhancer · Dux).
 
 -- workaround https://github.com/mpv-player/mpv/issues/11154
 mp.add_key_binding('mouse_move', nil, function() end)
@@ -18,6 +21,12 @@ local opts = {
 	margin_top = 50,
 	margin_bottom = 90,
 	ignore_left_single_long_while_window_dragging = true,
+	-- Left-button edge tap zones: fractions of the video width measured from
+	-- the left/right edge. 0 disables the zone.
+	left_edge_left_zone = 0,
+	left_edge_right_zone = 0,
+	left_edge_left = '',
+	left_edge_right = '',
 	left_single = '',
 	left_double = '',
 	left_long = '',
@@ -86,6 +95,10 @@ local function analyze_mouse(key)
 	local cmd_drag_start = opts[mbtn .. '_drag_start']
 	local cmd_drag_end = opts[mbtn .. '_drag_end']
 	local cmd_drag = opts[mbtn .. '_drag']
+	local cmd_edge_left = mbtn == 'left' and opts.left_edge_left or nil
+	local cmd_edge_right = mbtn == 'left' and opts.left_edge_right or nil
+	local edge_left_zone = mbtn == 'left' and (tonumber(opts.left_edge_left_zone) or 0) or 0
+	local edge_right_zone = mbtn == 'left' and (tonumber(opts.left_edge_right_zone) or 0) or 0
 
 	if not cmd_single and
 		not cmd_double and
@@ -93,7 +106,9 @@ local function analyze_mouse(key)
 		not cmd_long_end and
 		not cmd_drag_start and
 		not cmd_drag_end and
-		not cmd_drag then
+		not cmd_drag and
+		not cmd_edge_left and
+		not cmd_edge_right then
 		return
 	end
 
@@ -102,6 +117,26 @@ local function analyze_mouse(key)
 		msg.verbose('single_click')
 		mp.command(cmd_single)
 	end or nop
+	local edge_left_click = cmd_edge_left and function()
+		msg.verbose('edge_left_click')
+		mp.command(cmd_edge_left)
+	end or nop
+	local edge_right_click = cmd_edge_right and function()
+		msg.verbose('edge_right_click')
+		mp.command(cmd_edge_right)
+	end or nop
+
+	local function edge_click_at(x)
+		if width <= 0 or x < 0 or x > width then return nil end
+		local frac = x / width
+		if cmd_edge_left and edge_left_zone > 0 and frac <= edge_left_zone then
+			return edge_left_click
+		end
+		if cmd_edge_right and edge_right_zone > 0 and frac >= 1 - edge_right_zone then
+			return edge_right_click
+		end
+		return nil
+	end
 	local double_click = cmd_double and function()
 		msg.verbose('double_click')
 		mp.command(cmd_double)
@@ -170,12 +205,18 @@ local function analyze_mouse(key)
 	local function btn_down(x, y)
 		msg.debug('btn_down', x, y)
 		long_fired = false
-		if double_click_timeout:is_enabled() then
+		local edge_cb = edge_click_at(x)
+		-- A fresh press in an edge zone must not complete a pending
+		-- center-tap double click; edge taps stack independently.
+		if double_click_timeout:is_enabled() and not edge_cb then
 			double_click_timeout:kill()
 			long_click_timeout:kill()
 			recognized_event(double_click)
 			drag_possible = false
 		else
+			if double_click_timeout:is_enabled() then
+				double_click_timeout:kill()
+			end
 			double_click_timeout.timeout = double_time
 			double_click_timeout:resume()
 			long_click_timeout:resume()
@@ -188,7 +229,14 @@ local function analyze_mouse(key)
 	end
 	local function btn_up()
 		msg.debug('btn_up')
-		if not double_click_timeout:is_enabled() and long_click_timeout:is_enabled() and
+		local edge_cb = (not dragging and drag_possible and not long_fired)
+			and edge_click_at(last_down_x) or nil
+		if edge_cb then
+			-- Immediate, stackable edge action: never schedule single/double.
+			double_click_timeout:kill()
+			long_click_timeout:kill()
+			recognized_event(edge_cb)
+		elseif not double_click_timeout:is_enabled() and long_click_timeout:is_enabled() and
 			not dragging and drag_possible then
 			recognized_event(single_click)
 		end

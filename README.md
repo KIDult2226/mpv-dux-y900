@@ -2,7 +2,7 @@
 > **Y900 / 8E (SM8750) fork modifications** — maintained by [KIDult2226](https://github.com/KIDult2226) · part of the [Y900 / TB522FU Linux porting hub](https://github.com/KIDult2226/y900-porting).
 >
 > **通用 / Universal**
-> - Dux/Material 3 mpv touch OSD, long-press fast-forward, touch gesture scripts (brightness/volume), audio/subtitle/more menus, info panel and native stats overlay.
+> - Dux/Material 3 mpv touch OSD, long-press fast-forward, damped adaptive horizontal seek, edge-tap ±10 s, touch gesture scripts (brightness/volume), audio/subtitle/more menus, info panel and native stats overlay.
 >
 > **Y900 / 8E (SM8750) 专用 / specific**
 > - Y900 (TB522FU) panel-specific NT36536E LUT/HDR profiles (`tb522fu.lua`, `lut/*.cube`), Y900 brightness/volume gestures and Dux integration; verified on Y900 with uinput touch injection.
@@ -22,7 +22,7 @@
 | 方面 | 上游原版 | Y900 / 本 fork |
 | --- | --- | --- |
 | OSD / 控制 | 默认 mpv OSC | Dux/Material 3 触屏 OSD：标题+窗口按钮、进度/音量/音轨/字幕/长按倍速/全屏/更多设置；窄窗口自动收起 ±10s 按钮 |
-| 触屏手势 | 无 | 左侧上下滑亮度（Dux OSD）、右侧上下滑音量、长按 2.0× 快进 HUD、单击隐藏/显示控制条 |
+| 触屏手势 | 无 | 左侧上下滑亮度（Dux OSD）、右侧上下滑音量、中间竖滑全屏（带预览）、长按 2.0× 快进 HUD、横向阻尼自适应 seek、左右边缘点击 ±10s、单击隐藏/显示控制条、双击播放/暂停 HUD |
 | 菜单 / 信息 | 原生菜单 | 音轨/字幕/更多菜单；Info 面板（硬解/软解徽标、编码/色彩/hwdec/刷新率/丢帧）与 mpv 原生统计 |
 | Y900 面板/解码 | 无 | SM8750 VPU VA-API 硬解、`tb522fu.lua` + NT36536E LUT/HDR profiles、matugen 换色、Dux 亮度/音量联动 |
 
@@ -124,7 +124,9 @@ Dux / Material 3 风格的 mpv OSD + 菜单 + 手势分发中心：
   - 打开期间每 0.5 秒刷新一次（丢帧、音画同步等实时变化）。
   - 底部 **关闭** 按钮或点击卡片外区域关闭。
   - 底部 **mpv 原生统计** 按钮：关闭 Dux 面板并把遮罩让给 mpv 内置 `stats` overlay（`script-binding stats/display-page-1-toggle`，即 `i` 键的默认统计页，显示 `HW: vaapi` 等完整信息）；此时单击/双击/长按/拖动都会先关闭内置统计并恢复 Dux 控制条。
-- **HUD**：音量、快进、seek、全屏等临时提示卡片；亮度 HUD 由 Dux 自己的 OSD 提供（`dms brightness`）。
+- **HUD**：音量、快进、seek、边缘 ±10s、播放/暂停、全屏等临时提示卡片；亮度 HUD 由 Dux 自己的 OSD 提供（`dms brightness`）。
+  - 双击播放/暂停：显示 0.8 秒“播放状态 · 播放中 / 已暂停”HUD。
+  - 中间区域竖滑：越过阈值时实时预览“全屏 / 窗口”HUD，松手才真正切换；回退到阈值内或目标与当前一致时清除预览。
 - **主题热重载**：每 0.5 秒检查 `~/.config/mpv/dux-theme.lua`；文件变化后自动重读并重绘，无需重启 mpv。文件缺失、语法错误或颜色格式非法时保留上一套有效配色（初始内置深色 fallback）。
 
 ### 2. `scripts/pointer-event.lua`（基于 upstream 1.2.1 修改）
@@ -137,6 +139,12 @@ Dux / Material 3 风格的 mpv OSD + 菜单 + 手势分发中心：
 - 非长按情况（单击、拖动、在控制区上按下）不会误发 `long_end`。
 - 保留 upstream 的单/双击、长按、拖动识别与区域裁剪逻辑。
 
+新增左键边缘点击回调（对齐 Video Touch Enhancer · Dux）：
+
+- `left_edge_left_zone` / `left_edge_right_zone` 指定左右边缘热区占画面宽度的比例（`pointer-event.conf` 设为 `0.25`，即左右各 1/4）。
+- `left_edge_left` / `left_edge_right` 在松手时**立即**触发（不等 300ms 双击判定），连续点击可叠加，不进入 `single` / `double` 分发。
+- 边缘热区内按下若形成拖动或长按，则仍走普通拖动/长按；`dux_ui` 收到边缘消息后会先检查 Dux 控件命中，点中进度条/按钮时保持原有 UI 行为。
+
 ### 3. `scripts/touch-gestures.lua`（基于 upstream 1.1.0 修改）
 
 来源：[christoph-heinrich/mpv-touch-gestures](https://github.com/christoph-heinrich/mpv-touch-gestures)（GPL-2.0）。
@@ -144,9 +152,13 @@ Dux / Material 3 风格的 mpv OSD + 菜单 + 手势分发中心：
 Y900 本地改动：
 
 - **左侧 1/3 上下滑动 → 内屏亮度**：通过 Dux `dms brightness get <device>` 读取、`dms ipc call brightness set <N> <device>` 设置；串行化请求 + 50ms 合并节流 + 校验 Dux 成功输出；失败时中止本次手势；不触碰键盘背光。设备默认 `backlight:ktz8866-backlight`。若设备/`dms` 不可用，该区域回退为纵向调播放速度。
-- **中间 1/3 上下滑动 → 全屏切换**：下滑把 `fullscreen` 设为 true，上滑设为 false；阈值 `fullscreen_drag_distance`（默认 60 逻辑像素）。仅在目标状态与当前状态不同时应用。
+- **中间 1/3 上下滑动 → 全屏切换**：下滑把 `fullscreen` 设为 true，上滑设为 false；阈值 `fullscreen_drag_distance`（默认 60 逻辑像素）。仅在目标状态与当前状态不同时应用；拖动越过阈值时通过 `fullscreen_preview` 实时预览目标状态，松手才提交。
 - **右侧 1/3 上下滑动 → 音量**：按屏幕高度百分比调整 `volume`，上限遵循 mpv `volume-max`。
-- **横向拖动 → seek**：默认 `horizontal_drag=seek`，`proportional_seek=yes`、`seek_scale=1`；也可在配置里改为 `playlist` 切上一首/下一首。
+- **横向拖动 → 阻尼自适应 seek**（从浏览器版 `Video Touch Enhancer · Dux` 移植）：
+  - 默认 `horizontal_drag=seek`、`seek_mode=adaptive`：整屏跨度与总时长解耦（`seek_full_span=90` 秒），归一化位移按 `seek_damping=1.5` 的幂曲线映射，并受超长片下限 `seek_span_floor_frac=0.03`（至少 15s）和短片上限 `seek_span_ceil_frac=0.5` 约束；小位移可做秒级微调，长距离仍可快速跨片。
+  - 拖动中每 50ms 最多发一次关键帧预览 seek（`absolute+keyframes`），松手时执行一次精确 seek（`absolute+exact`），与浏览器版一致。
+  - 需要旧版线性/按比例映射时可设 `seek_mode=proportional`，继续使用 `proportional_seek` / `seek_scale`；也可在配置里改为 `horizontal_drag=playlist` 切上一首/下一首。
+  - 触控起点计入总位移：`pointer-event` 在越过拖动阈值时会把从按下点累计的位移一次性交给本脚本，不会丢失阈值前的 10px。
 - **HUD 委托给 `dux_ui.lua`**：手势反馈不再使用 mpv 默认 OSD；亮度交给 Dux 原生 OSD，音量/快进/seek 走 Dux 风格 HUD。
 - **旧行为调整**：双击不再在此脚本处理（双击播放/暂停统一由 `dux_ui.lua` 分发）；长按也不在此脚本绑定菜单，而是由 `dux_ui.lua` 处理为倍速快进。
 
@@ -216,12 +228,13 @@ osd-font=Noto Sans CJK SC
 | 操作位置 | 手势 | 行为 |
 |---|---|---|
 | 视频画面 | 单击 | 显示/隐藏控制条（全屏时同时隐藏顶部标题和窗口按钮；窗口模式右上按钮常显） |
-| 视频画面 | 双击 | 播放 / 暂停（点在进度条/音量条上不触发） |
+| 画面左右边缘 1/4 | 单击 | 左边缘快退 10 秒 / 右边缘快进 10 秒；立即生效、连续点击叠加，不触发单击/双击判定（点中 Dux 控件时保持控件行为） |
+| 视频画面 | 双击 | 播放 / 暂停并显示 0.8 秒“播放状态”HUD（点在进度条/音量条上不触发） |
 | 视频画面 | 长按 | 按住时以当前 `fast_speed` 倍速快进（默认 **2.0×**），松手恢复原速并保存原播放速度 |
 | 左侧 1/3 | 上下滑动 | 内屏亮度（Dux `dms` OSD；0–100%，下限 5%，拖满约 3 个屏幕高度覆盖全程；默认设备 `backlight:ktz8866-backlight`） |
-| 中间 1/3 | 下滑 / 上滑 | 下滑进入全屏 / 上滑退出全屏（阈值 60 逻辑像素） |
+| 中间 1/3 | 下滑 / 上滑 | 下滑进入全屏 / 上滑退出全屏（阈值 60 逻辑像素；越界实时预览 HUD，松手提交） |
 | 右侧 1/3 | 上下滑动 | mpv 音量（0..`volume-max`） |
-| 画面任意处 | 左右滑动 | 跳转进度（默认按比例 seek；可在 `touch-gestures.conf` 改 `horizontal_drag=playlist`） |
+| 画面任意处 | 左右滑动 | 阻尼自适应 seek：整屏约 90s（受 3% 下限 / 50% 上限约束），`norm^1.5`，拖动中 50ms 关键帧预览、松手精确跳转（`touch-gestures.conf` 可调；也可改 `horizontal_drag=playlist`） |
 | 进度条 | 点按/拖动轨道 | 精确 seek |
 | 进度条音量滑条 | 点按/拖动 | 设置音量 |
 | 进度条 `⏩ 2.0×` 胶囊 | 单击 | 循环调整长按快进倍速 `1.5 / 2.0 / 2.5 / 3.0`，持久化 |
@@ -246,13 +259,14 @@ osd-font=Noto Sans CJK SC
 ├── mpv.conf                         # vo=gpu-next, hwdec=vaapi, HDR profiles, Dux OSC 开关
 ├── dux-theme.lua                    # matugen 生成样例（首次可直接用，之后由 matugen 覆盖）
 ├── scripts/
-│   ├── dux_ui.lua                   # Dux/Material 3 OSD、菜单、播放信息面板、手势分发、主题热重载
-│   ├── pointer-event.lua            # upstream 1.2.1 + *_long_end 回调
-│   ├── touch-gestures.lua           # upstream 1.1.0 + Y900 亮度/全屏/三区手势补丁
+│   ├── dux_ui.lua                   # Dux/Material 3 OSD、菜单、播放信息面板、手势分发、边缘 ±10s、播放/全屏 HUD、主题热重载
+│   ├── pointer-event.lua            # upstream 1.2.1 + *_long_end 回调 + 左键左右边缘点击回调
+│   ├── touch-gestures.lua           # upstream 1.1.0 + Y900 亮度/全屏/三区手势 + 阻尼自适应 seek 补丁
 │   └── tb522fu.lua                  # HDR/面板 LUT 单 profile 选择器（带 Ctrl+Alt+c bypass）
 ├── script-opts/
-│   ├── pointer-event.conf           # 所有事件转发给 dux_ui
-│   └── touch-gestures.conf          # 亮度设备、量程、节流、全屏阈值、横向 seek 配置
+│   ├── dux_ui.conf                  # 边缘点击 seek 开关/步长（默认 10s）
+│   ├── pointer-event.conf           # 所有事件转发给 dux_ui；左右边缘热区 25% + edge_left/edge_right
+│   └── touch-gestures.conf          # 亮度设备、量程、节流、全屏阈值、阻尼自适应 seek 参数
 ├── matugen/
 │   ├── config-snippet.toml          # 追加到 ~/.config/matugen/config.toml 的模板条目
 │   └── templates/
@@ -315,7 +329,8 @@ DMS 换壁纸/重跑 matugen 时会生成 `~/.config/mpv/dux-theme.lua`；运行
 
 - **亮度设备**：修改 `script-opts/touch-gestures.conf` 的 `brightness_device`（先运行 `dms brightness get` 查看设备命名格式）；若该设备或 `dms` 不存在，左侧纵向滑动会回退成播放速度调节。
 - **全屏滑动阈值**：`fullscreen_drag_distance`（逻辑像素，默认 60）。
-- **横向手势模式**：`horizontal_drag=seek`（默认）或 `playlist`；`proportional_seek`、`seek_scale` 可调。
+- **横向手势模式**：`horizontal_drag=seek`（默认）或 `playlist`。`seek_mode=adaptive` 时用 `seek_full_span`（整屏秒数，默认 90）、`seek_damping`（幂指数，默认 1.5）、`seek_span_floor_frac`（默认 0.03）、`seek_span_ceil_frac`（默认 0.5）调节曲线；需要旧行为时设 `seek_mode=proportional` 并调 `proportional_seek`、`seek_scale`。
+- **边缘点击快进/快退**：`script-opts/dux_ui.conf` 的 `edge_seek_enabled`、`edge_seek_step`（默认 10 秒）；热区大小在 `script-opts/pointer-event.conf` 的 `left_edge_left_zone` / `left_edge_right_zone`（默认 `0.25`，设为 `0` 可关闭对应热区）。
 - **HDR 输出名**：`scripts/tb522fu.lua` 默认 `DSI-1`；在其他设备上用 `~/.config/mpv/script-opts/tb522fu.conf` 的 `output=...` 覆盖，或直接删除 `scripts/tb522fu.lua` 与 `lut/`。
 - **字体**：若没有上述字体，修改 `mpv.conf` 的 `osd-font` 与 `scripts/dux_ui.lua` 顶部的 `FONT_TEXT` / `FONT_ICON`。
 - **窗口控制**：右上角按钮使用 mpv 的 `window-minimized` / `window-maximized` 属性；若合成器不支持，可只使用关闭按钮或隐藏顶栏按钮。
@@ -351,11 +366,22 @@ tools/hdr30/mpv_hdr30_check.sh --help
 
 HDR/面板 LUT 方面：沿用 Y900 既有验证记录（CP34/CP39）——内屏全屏 PQ 输出切换到 DSI-1 10bpc、Colorspace 9、EOTF 2，退出恢复 SDR cs0；**没有做面板测光、实屏高光或色准测量结论**。
 
+### 实测记录（2026-12-27，x86_64 Xvfb + mpv 0.42.0 + xdotool 回归）
+
+针对从浏览器版移植的触屏逻辑，在隔离的 Xvfb 显示上用真实 mpv（800×450 窗口、600s 测试片、IPC 查询属性）验证：
+
+- 边缘点击：左边缘 300→290、右边缘 300→300→320（连续两次 `+10s` 叠加且未触发双击暂停）；点击进度条最左端跳到 `3.3s` 而非 `290s`，点击底部控制条空白处不触发边缘 seek（Dux 控件优先）。
+- 阻尼自适应 seek：800px 宽画面拖动 200px（`norm=0.25`，`0.25^1.5 × 90 = 11.25s`）300→311.3s，反向拖动回到 288.8s；10fps 测试片精确落在帧边界；拖动中日志可见关键帧预览（约 270s）后松手精确跳转。
+- 长按：按住 500ms 后 `speed=2.0`，松手恢复 `1.0`。
+- 中间竖滑：下滑进入全屏、上滑退出；音量：右侧上滑 90px 从 50→70（一屏高度=100%）。
+- 双击画面切换 `pause`；双击进度条不触发播放/暂停；Lua 语法检查全部通过，mpv 日志无脚本报错。
+
 ---
 
 ## 许可与致谢
 
-- `scripts/pointer-event.lua`：基于 [christoph-heinrich/mpv-pointer-event](https://github.com/christoph-heinrich/mpv-pointer-event) 1.2.1（GPL-2.0），按本仓库需要增加了 `*_long_end` 回调。
-- `scripts/touch-gestures.lua`：基于 [christoph-heinrich/mpv-touch-gestures](https://github.com/christoph-heinrich/mpv-touch-gestures) 1.1.0（GPL-2.0），增加了 Y900/Dux 的亮度、全屏、三区手势与 HUD 委托改动。
+- `scripts/pointer-event.lua`：基于 [christoph-heinrich/mpv-pointer-event](https://github.com/christoph-heinrich/mpv-pointer-event) 1.2.1（GPL-2.0），按本仓库需要增加了 `*_long_end` 回调与左右边缘点击回调。
+- `scripts/touch-gestures.lua`：基于 [christoph-heinrich/mpv-touch-gestures](https://github.com/christoph-heinrich/mpv-touch-gestures) 1.1.0（GPL-2.0），增加了 Y900/Dux 的亮度、全屏（带预览）、三区手势、阻尼自适应横向 seek 与 HUD 委托改动。
+- 阻尼自适应 seek、边缘点击 ±10s、播放/全屏预览 HUD 等触屏语义移植自姊妹项目 [video-touch-enhancer-dux](https://github.com/KIDult2226/video-touch-enhancer-dux)（`main.user.js` v0.2.x）。
 - `scripts/dux_ui.lua`、`scripts/tb522fu.lua`、`mpv.conf`、matugen 模板与 LUT 为本机 Y900 定制内容。
 - 整个仓库按 **GPL-2.0** 分发（见 `LICENSE`）。
